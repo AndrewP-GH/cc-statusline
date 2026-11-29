@@ -8,7 +8,7 @@
     {
       "name": "cc-statusline",
       "source": "./plugins/cc-statusline",
-      "description": "Two-line status line: model/cwd/git/time plus a context bar and 5h/7d rate-limit dots (time-fill, pace color) and session cost. Pure POSIX shell — no node, bun, or jq."
+      "description": "Two-line status line with direct 5h/7d limits and optional Codex primary quota. Bash and awk; optional curl."
     }
   ]
 }
