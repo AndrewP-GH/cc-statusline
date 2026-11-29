@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+case "$*" in
+  *fixture-only-key-0123456789abcdef*) printf 'key in argv\n' >&2; exit 93 ;;
+esac
+[ "$1" = '-q' ] || { printf 'curl config not disabled\n' >&2; exit 94; }
+case " $* " in
+  *' http://127.0.0.1:8317/v8/management/credentials '*) ;;
+  *) printf 'wrong destination\n' >&2; exit 95 ;;
+esac
+IFS= read -r cfg
+case "$cfg" in
+  *fixture-only-key-0123456789abcdef*) ;;
+  *) printf 'missing auth header\n' >&2; exit 96 ;;
+esac
+printf '%s\n' "$CC_SL_TEST_PAYLOAD"
+exit "${CC_SL_TEST_CURL_STATUS:-0}"
