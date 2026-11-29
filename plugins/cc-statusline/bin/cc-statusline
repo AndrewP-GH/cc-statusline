@@ -15,42 +15,71 @@
 
 input=$(cat)
 
-# --- parse the JSON once (path-aware scalar extraction) -----------------------
 read_fields() {
-  printf '%s' "$input" | awk '
+  printf '%s' "$input" | awk -v mode="${1:-session}" '
     { rec = rec $0 "\n" }
-    function ws() { while (pos <= len) { c = substr(S, pos, 1)
+    function ws(   c) { while (pos <= len) { c = substr(S, pos, 1)
         if (c == " " || c == "\t" || c == "\n" || c == "\r") pos++; else break } }
-    function str(   out, c, nc) { pos++; out = ""
+    function str(   out, c, nc, hex) { pos++; out = ""
       while (pos <= len) { c = substr(S, pos, 1)
+        if (c == "\"") { pos++; return out }
+        if (c == "\n" || c == "\r" || c == "\t") { bad = 1; return out }
         if (c == "\\") { nc = substr(S, pos + 1, 1)
-          if (nc == "n") out = out "\n"; else if (nc == "t") out = out "\t"
-          else out = out nc; pos += 2; continue }
-        if (c == "\"") { pos++; break }
+          if (nc == "u") { hex = substr(S, pos + 2, 4)
+            if (length(hex) != 4 || hex ~ /[^0-9a-fA-F]/) { bad = 1; return out }
+            out = out "?"; pos += 6; continue }
+          if (nc == "n") out = out "\n"
+          else if (nc == "t") out = out "\t"
+          else if (nc == "r") out = out "\r"
+          else if (nc == "b" || nc == "f") out = out "?"
+          else if (nc == "\\" || nc == "/" || nc == "\"") out = out nc
+          else { bad = 1; return out }
+          pos += 2; continue }
         out = out c; pos++ }
-      return out }
+      bad = 1; return out }
     function prim(   out, c) { out = ""
       while (pos <= len) { c = substr(S, pos, 1)
         if (c == "," || c == "}" || c == "]" || c == " " || c == "\t" || c == "\n" || c == "\r") break
         out = out c; pos++ }
+      if (out !~ /^(null|true|false|-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?)$/) bad = 1
       return out }
     function value(path,   c) { ws(); c = substr(S, pos, 1)
       if (c == "{") obj(path)
       else if (c == "[") arr(path)
       else if (c == "\"") V[path] = str()
-      else V[path] = prim() }
-    function obj(path,   k) { pos++; ws()
+      else if (c != "") V[path] = prim()
+      else bad = 1 }
+    function obj(path,   k, c) { pos++; ws()
       if (substr(S, pos, 1) == "}") { pos++; return }
-      while (1) { ws(); k = str(); ws(); pos++   # skip :
-        value(path "." k); ws(); c = substr(S, pos, 1); pos++
-        if (c == ",") continue; else break } }   # skip , or }
-    function arr(path,   i) { pos++; ws()
-      if (substr(S, pos, 1) == "]") { pos++; return }
+      while (!bad) { ws(); if (substr(S, pos, 1) != "\"") { bad = 1; return }
+        k = str(); ws(); if (substr(S, pos, 1) != ":") { bad = 1; return }
+        pos++; value(path "." k); ws(); c = substr(S, pos, 1); pos++
+        if (c == "}") return
+        if (c != ",") { bad = 1; return } } }
+    function arr(path,   i, c) { pos++; ws()
+      if (substr(S, pos, 1) == "]") { N[path] = 0; pos++; return }
       i = 0
-      while (1) { value(path "." i); i++; ws(); c = substr(S, pos, 1); pos++
-        if (c == ",") continue; else break } }
+      while (!bad) { value(path "." i); i++; ws(); c = substr(S, pos, 1); pos++
+        if (c == "]") { N[path] = i; return }
+        if (c != ",") { bad = 1; return } } }
     END {
-      S = rec; len = length(S); pos = 1; value("")
+      S = rec; len = length(S); pos = 1; ws()
+      if (substr(S, pos, 1) != "{") exit
+      value(""); ws(); if (bad || pos <= len) exit
+      if (mode == "management") {
+        for (i = 0; i < N[".files"]; i++) {
+          p = ".files." i
+          if (V[p ".provider"] != "codex") continue
+          observed = V[p ".quota.observed_at"]
+          used = V[p ".quota.signals.X-Codex-Primary-Used-Percent"]
+          reset = V[p ".quota.signals.X-Codex-Primary-Reset-At"]
+          gsub(/[^0-9TZ:+.-]/, "?", observed)
+          gsub(/[^0-9.]/, "?", used)
+          gsub(/[^0-9.]/, "?", reset)
+          printf "%s|%s|%s\n", observed, used, reset
+        }
+        exit
+      }
       eff = (V[".effort.level"] != "") ? V[".effort.level"] : V[".effort"]
       print V[".model.display_name"]
       print eff
@@ -138,11 +167,11 @@ fmt_remaining() { # $1=sec $2=daily(1/0) — rounds to nearest unit
 }
 
 render_window() { # $1=label $2=windowSec $3=units $4=daily $5=used $6=reset
-  local label=$1 win=$2 units=$3 daily=$4 used=$5 reset=$6
+  local label=$1 win=$2 units=$3 daily=$4 used=$5 reset=$6 pace_now=${7:-$now}
   is_set "$reset" || return 0
   reset=${reset%.*}
   case "$reset" in ''|*[!0-9]*) return 0 ;; esac
-  local elapsed=$(( now - (reset - win) ))
+  local elapsed=$(( pace_now - (reset - win) ))
   [ "$elapsed" -lt 0 ] && elapsed=0
   [ "$elapsed" -gt "$win" ] && elapsed=$win
   local u; u=$(round "$used"); u=${u:-0}
@@ -180,6 +209,43 @@ render_window() { # $1=label $2=windowSec $3=units $4=daily $5=used $6=reset
   printf '%s %s%s%s%s %s↻%s%s' "$label" "$col" "$dots" "$RESET" "$pct" "$DIM" "$(fmt_remaining $(( reset - now )) "$daily")" "$RESET"
 }
 
+codex_primary() {
+  local origin=${CC_SL_PROXY_MANAGEMENT_ORIGIN:-} keyfile=${CC_SL_PROXY_MANAGEMENT_KEY_FILE:-$HOME/.config/ccx/management.key}
+  local key response observed used reset datepart zone fraction epoch
+  local newest=-1 newest_fraction= selected_used= selected_reset= ambiguous=0
+  [[ "$origin" =~ ^http://127\.0\.0\.1:([0-9]{1,5})$ ]] || return
+  [ "${ANTHROPIC_BASE_URL:-}" = "$origin" ] || return
+  [ -r "$keyfile" ] && command -v curl >/dev/null 2>&1 || return
+  IFS= read -r key < "$keyfile" || [ -n "$key" ] || return
+  case "$key" in ''|*[!A-Za-z0-9_-]*) return ;; esac
+  response=$(printf 'header = "X-Management-Key: %s"\n' "$key" | curl -q --config - --silent --fail --noproxy '*' --max-redirs 0 --connect-timeout 0.2 --max-time 0.5 --max-filesize 1048576 --proto '=http' "$origin/v8/management/credentials" 2>/dev/null) || return
+  input=$response
+  while IFS='|' read -r observed used reset; do
+    [[ "$observed" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\.([0-9]{1,9}))?(Z|[+-][0-9]{2}:[0-9]{2})$ ]] || continue
+    datepart=${BASH_REMATCH[1]}
+    fraction=${BASH_REMATCH[3]}
+    zone=${BASH_REMATCH[4]}
+    [ "$zone" = Z ] && zone=+0000 || zone=${zone/:/}
+    epoch=$(date -u -j -f '%Y-%m-%dT%H:%M:%S%z' "$datepart$zone" +%s 2>/dev/null) || epoch=$(date -d "$observed" +%s 2>/dev/null) || continue
+    fraction="${fraction}000000000"
+    fraction=${fraction:0:9}
+    if [ "$epoch" -gt "$newest" ] || { [ "$epoch" -eq "$newest" ] && [[ "$fraction" > "$newest_fraction" ]]; }; then
+      newest=$epoch newest_fraction=$fraction selected_used=$used selected_reset=$reset ambiguous=0
+    elif [ "$epoch" -eq "$newest" ] && [ "$fraction" = "$newest_fraction" ] && { [ "$selected_used" != "$used" ] || [ "$selected_reset" != "$reset" ]; }; then
+      ambiguous=1
+    fi
+  done < <(read_fields management)
+  [ "$newest" -ge 0 ] && [ "$newest" -le "$now" ] && [ "$ambiguous" -eq 0 ] || return
+  [[ "$selected_used" =~ ^([0-9]{1,3})(\.[0-9]+)?$ ]] || return
+  local whole=${BASH_REMATCH[1]}
+  [ "$whole" -le 100 ] || return
+  if [ "$whole" -eq 100 ] && [[ "$selected_used" == *.* ]] && [[ "${selected_used#*.}" == *[!0]* ]]; then return; fi
+  [[ "$selected_reset" =~ ^[0-9]{1,11}$ ]] && [ "$selected_reset" -gt "$now" ] || return
+  local age=$((now - newest))
+  printf '%s' "$(render_window 'Cx·7d' 604800 7 1 "$selected_used" "$selected_reset" "$newest")"
+  if [ "$age" -ge 60 ]; then printf ' %s◷%s%s' "$DIM" "$(fmt_remaining "$age" 0)" "$RESET"; fi
+}
+
 ctxseg=""
 if is_set "$ctx"; then
   cpct=$(round "$ctx"); cpct=${cpct:-0}
@@ -196,6 +262,8 @@ seg5=$(render_window "5h" 18000 5 0 "$fh_used" "$fh_reset")
 seg7=$(render_window "7d" 604800 7 1 "$sd_used" "$sd_reset")
 usage="$seg5"
 [ -n "$seg7" ] && { [ -n "$usage" ] && usage="$usage | $seg7" || usage="$seg7"; }
+codexseg=$(codex_primary)
+[ -n "$codexseg" ] && { [ -n "$usage" ] && usage="$usage | $codexseg" || usage="$codexseg"; }
 
 stat=""
 if is_set "$cost"; then
